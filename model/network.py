@@ -136,6 +136,10 @@ class Machine(nn.Module):
 
         for _ in range(count):
             logits = logits[:, -1, :] / temp #only the last position predicts the next token and temp sharpens or flattens it
+            recent = ids[:, -64:] #last 64 tokens
+            picked = logits.gather(1, recent) #scores of tokens already used
+            picked = torch.where(picked > 0, picked / 1.3, picked * 1.3) #make repeats less likely
+            logits = logits.scatter(1, recent, picked) #put the lowered scores back
 
             if topK:
                 cutoff = torch.topk(logits, topK).values[:, -1:] #score of the topK best token

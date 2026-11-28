@@ -32,6 +32,16 @@ vocabDir = stateDir / "token.json" #bpe tokenizer made once by prep.py
 #Settings--------------------------------------------------------------------------------
 sectionWeights = {"gn": 0.3, "lw": 0.5, "ch": 2} #how often each section is sampled as size times weight and any code not listed is 1
 
+primer = (
+    "User: What is SQL?\nKiwiML: SQL is short for Structured Query Language, which is a declarative programming language typically used for querying, exploring, and interacting with structured data.\n\n"
+    "User: What is an API?\nKiwiML: An application programming interface (API) is a way for two or more computer programs to communicate with each other. It is a type of software interface, offering a service to other pieces of software.\n\n"
+    "User: Explain how a Justice is appointed to the US Supreme Court\nKiwiML: The US President nominates a Supreme Court judge who subsequently has to be confirmed by the US Senate.\n\n"
+    "User: What is electronics engineering?\nKiwiML: Electronics engineering is the design and construction of electronic circuits to solve practical problems.\n\n"
+    "User: What are some classes you need to take in university to become an aerospace engineer?\nKiwiML: Some classes you need to take in university to become an aerospace engineer include thermodynamics, aerodynamics, fluid dynamics, and mechanics of materials.\n\n"
+    "User: What is type 1 diabetes?\nKiwiML: Type 1 diabetes is an autoimmune condition where beta cells that make insulin are destroyed by the immune system. Insulin is required to help regulate glucose levels in the bloodstream.\n\n"
+    "User: Who discovered the double-helix DNA structure?\nKiwiML: James Watson and Francis Crick identified the double-helix structure of deoxyribonucleic acid in 1953.\n\n"
+) #format pairs for sampling for ai
+
 
 #Helpers--------------------------------------------------------------------------------
 def optimalDevice():
@@ -50,7 +60,7 @@ class Run:
         self.config = config #model shape replaced by the checkpoint config if one existshi
         self.practice = practice #training settings like batch accumulate rate interval and ceiling
         self.length = 500 #max tokens per reply
-        self.history = "" #conversation so far
+        self.history = primer #conversation so far starting with the example pairs
         self.step = 0 #total training steps
         self.running = True #false ends the loop
         self.memmap = None #section code to list of train and val pairs filled by the first /train
@@ -285,7 +295,7 @@ class Run:
             torch.save({
                 "weights": self.model.state_dict(),
                 "optimizer": self.optimizer.state_dict(), #lets training resume smoothly
-                "tokenizer": str(vocabDir), #which tokenizer these weights need
+                "tokenizer": self.tokenizer.to_str(), #the whole tokenizer as text so weights and tokenizer can never drift apart
                 "recordVal": self.recordVal, #lowest val loss so it survives restarts
                 "config": asdict(self.config), #model shape these weights fit
                 "step": self.step,
@@ -298,7 +308,7 @@ class Run:
 
     #Commands--------------------------------------------------------------------------------
     def clear(self, args):
-        self.history = ""
+        self.history = primer
 
     def showHelp(self, args):
         for name, (_, description) in self.commands.items():

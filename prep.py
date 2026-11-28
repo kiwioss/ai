@@ -1,5 +1,6 @@
 #Import--------------------------------------------------------------------------------
 from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
+from model.config import Config, secShares
 from pathlib import Path
 from tqdm import tqdm
 import numpy as np
@@ -25,15 +26,17 @@ batchDocs = 10_000
 def buildSample():
     sections = {}
     for f in sorted(dataDir.glob("*.txt")): #Find all txt
-        sections.setdefault(f.name[:2], []).append(f) 
+        sections.setdefault(f.name[:2], []).append(f)
 
-    weighted = {c: sum(f.stat().st_size for f in fs) * weights.get(c, 1) for c, fs in sections.items()}
-    total = sum(weighted.values())
+    sizes = {c: sum(f.stat().st_size for f in fs) for c, fs in sections.items()} #bytes per section
+    leftover = 1 - sum(secShares.values()) #the 5.5 percent for sections not listed
+    restSize = sum(n for c, n in sizes.items() if c not in secShares)
 
     with open(sampleDir, "w", encoding="utf-8") as out:
         for code, files in sections.items():
-            share = sampleMB * weighted[code] / total #This section's MB in the sample
+            share = sampleMB * (secShares[code] if code in secShares else leftover * sizes[code] / restSize) #mb of this section in the sample
             perFile = share / len(files)
+            ...
             for f in files:
                 with open(f, encoding="utf-8") as src:
                     out.write(src.read(int(perFile * 1_000_000)) + "\n\n") #Only the first part of each file
