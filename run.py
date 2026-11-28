@@ -14,6 +14,7 @@ import time
 import numpy as np
 import math
 import random
+import signal
 
 from model.config import Config, Train
 from model.network import Machine
@@ -46,7 +47,7 @@ class Run:
     def __init__(self, config: Config, practice: Train):
         self.device = optimalDevice()
         self.temperature = 0.75 #reply randomness where lower is safer and higher is more varied
-        self.config = config #model shape replaced by the checkpoint config if one exists
+        self.config = config #model shape replaced by the checkpoint config if one existshi
         self.practice = practice #training settings like batch accumulate rate interval and ceiling
         self.length = 500 #max tokens per reply
         self.history = "" #conversation so far
@@ -76,6 +77,8 @@ class Run:
         c = self.config
         self.model = Machine(vocab = c.vocab, context = c.context, embed = c.embed, numHeads = c.numHeads, numLayers = c.numLayers, dropOut = c.dropOut).to(self.device)
 
+        self.queryModel = self.model #replies come from this one and it starts as the latest weights
+
         #adamw where lr is the step size and betas set how much of the recent gradients it remembers with 0.95 as short memory so spikes fade fast
         #weight decay pulls every weight a little toward 0 each step by lr times 0.1 so weights stay small and do not memorize
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr = practice.rate, betas = (0.9, 0.95), weight_decay = 0.1)
@@ -98,6 +101,7 @@ class Run:
             "/save":  (self.saveModel, "save checkpoint"),
             "/quit":  (self.quit, "exit console"),
             "/loss":  (self.checkLoss, "display training loss"),
+            "/record": (self.useRecord, "use record model"),
         }
 
 
@@ -146,22 +150,25 @@ class Run:
 
     #Chat--------------------------------------------------------------------------------
     def query(self, line):
-        self.history += f"User: {line}\nKiwiML: " #labels must match the training data
+        self.history += f"User: {line}\nKiwiML:" #labels must match the training data
 
         ids = self.tokenizer.encode(self.history).ids[-self.config.context:] #last tokens that fit the context window
         ids = torch.tensor([ids], dtype=torch.long, device=self.device) #a batch of one
 
-        output = self.model.query(ids, self.length, self.temperature, self.eot)
+        output = self.queryModel.query(ids, self.length, self.temperature, self.eot)
 
         generation = self.tokenizer.decode(output[0, ids.shape[1]:].tolist()) #new tokens only
         generation = generation.split("\nUser:")[0].strip() #cut if it starts writing your next turn
 
         print("KiwiML: " + generation)
-        self.history += generation + "\n"
+        self.history += " " + generation + "\n\n"
 
 
     #Training--------------------------------------------------------------------------------
     def trainModel(self, args):
+        if self.device.type == "mps":
+            torch.mps.empty_cache() #give back memory that chat replies left cached so training does not swap
+        
         #print(self.practice)shows the real batch accumulate rate interval and ceiling
 
         count = int(args[0]) if args else self.practice.interval #/train 500 runs 500 steps and /train alone runs one interval
@@ -190,6 +197,9 @@ class Run:
 
                 self.optimizer.step() #update the weights
                 self.step += 1
+                if self.step >= self.practice.ceiling: #the schedule is finished so more steps would only overtrain
+                    tqdm.write(f"reached ceiling at step {self.step}")
+                    break
 
                 #every interval measure then keep the best version then save
                 if self.step % self.practice.interval == 0:
@@ -231,7 +241,7 @@ class Run:
         if step < warm:
             return top * (step + 1) / warm #warmup from 0 to top over 200 steps
 
-        progress = min(1, (step - warm) / max(1, self.practice.ceiling - warm))
+        progress = min(1, (step - warm) / max(1, self.practice.curve - warm))
         low = top / 10
         return low + 0.5 * (top - low) * (1 + math.cos(math.pi * progress)) #cosine decay from top down to top over 10
 
@@ -267,19 +277,24 @@ class Run:
 
     #Saving--------------------------------------------------------------------------------
     def saveModel(self, args, path = memoryDir): #memory.pt by default or record.pt when a new record is set
+        temp = path.with_suffix(".tmp") #write the new save to a side file
         path.parent.mkdir(exist_ok=True)
 
-        torch.save({
-            "weights": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(), #lets training resume smoothly
-            "tokenizer": str(vocabDir), #which tokenizer these weights need
-            "recordVal": self.recordVal, #lowest val loss so it survives restarts
-            "config": asdict(self.config), #model shape these weights fit
-            "step": self.step,
-        }, path)
+        keyException = signal.signal(signal.SIGINT, signal.SIG_IGN) #ctrl c does nothing while saving
+        try:
+            torch.save({
+                "weights": self.model.state_dict(),
+                "optimizer": self.optimizer.state_dict(), #lets training resume smoothly
+                "tokenizer": str(vocabDir), #which tokenizer these weights need
+                "recordVal": self.recordVal, #lowest val loss so it survives restarts
+                "config": asdict(self.config), #model shape these weights fit
+                "step": self.step,
+            }, temp)
+            temp.replace(path) #instant swap so the real file is always a full keyException or full new save
+        finally:
+            signal.signal(signal.SIGINT, keyException) #ctrl c works again even if the save crashed
 
         print(f"saved {path} at step {self.step}")
-
 
     #Commands--------------------------------------------------------------------------------
     def clear(self, args):
@@ -299,6 +314,23 @@ class Run:
         train, val = self.lossEstimate("train"), self.lossEstimate("val")
         self.model.eval() #lossEstimate turns training mode back on at the end
         print(f"step {self.step} | train {train:.3f} | val {val:.3f}")
+
+    def useRecord(self, args):
+        if self.chatModel is not self.model:
+            self.chatModel = self.model
+            print(f"communicating with record latest step {self.step}")
+            return
+
+        if not recordDir.exists():
+            print("no record yet")
+            return
+
+        saved = torch.load(recordDir, map_location=self.device)
+        c = Config(**saved["config"])
+        self.chatModel = Machine(vocab = c.vocab, context = c.context, embed = c.embed, numHeads = c.numHeads, numLayers = c.numLayers, dropOut = c.dropOut).to(self.device)
+        self.chatModel.load_state_dict(saved["weights"]) #weights only since chatting never needs the optimizer
+        self.chatModel.eval()
+        print(f"record step {saved['step']} val {saved['recordVal']:.3f}")
 
 
 #Run--------------------------------------------------------------------------------

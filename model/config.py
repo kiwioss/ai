@@ -9,8 +9,9 @@ class Config:
     embed: int = 640
     numHeads: int = 10
     numLayers: int = 10
-    dropOut: float = 0.1
+    dropOut: float = 0
     ceiling: int = 100_000
+    curve: int = 50_000
 
 #Training--------------------------------------------------------------------------------
 @dataclass
@@ -19,4 +20,5 @@ class Train:
     accumulate: int = 4
     rate: float = 3e-4
     interval: int = 100
-    ceiling: int = 100_000 #step where the cosine reaches its floor of rate / 10
+    ceiling: int = 100_000 #max amount of training
+    curve: int = 50_000 #learning curve
