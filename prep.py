@@ -8,7 +8,7 @@ import numpy as np
 from model.config import Config
 
 
-#Paths--------------------------------------------------------------------------------
+#Path--------------------------------------------------------------------------------
 root = Path(__file__).resolve().parent
 dataDir = root / "data"
 stateDir = root / "state"
@@ -16,7 +16,7 @@ vocabDir = stateDir / "token.json"
 sampleDir = stateDir / "sample.txt"
 
 
-#Settings--------------------------------------------------------------------------------
+#Setting--------------------------------------------------------------------------------
 sampleMB = 400
 weights = {"gn": 0.5, "lw": 0.5, "ch": 2} #change to prefix of file
 batchDocs = 10_000

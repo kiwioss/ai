@@ -5,7 +5,7 @@ except ImportError:
     pass
 
 from tokenizers import Tokenizer
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from tqdm import tqdm
 
@@ -16,11 +16,11 @@ import math
 import random
 import signal
 
-from model.config import Config, Train
+from model.config import Config, Train, secShares
 from model.network import Machine
 
 
-#Paths--------------------------------------------------------------------------------
+#Path--------------------------------------------------------------------------------
 root = Path(__file__).resolve().parent #ai folder from any working directory
 dataDir = root / "data" #txt sources and the bin token files made by prep.py
 stateDir = root / "state" #tokenizer and saved weights
@@ -29,9 +29,7 @@ recordDir = stateDir / "record.pt" #weights from the lowest val loss so far use 
 vocabDir = stateDir / "token.json" #bpe tokenizer made once by prep.py
 
 
-#Settings--------------------------------------------------------------------------------
-sectionWeights = {"gn": 0.3, "lw": 0.5, "ch": 2} #how often each section is sampled as size times weight and any code not listed is 1
-
+#Setting--------------------------------------------------------------------------------
 primer = (
     "User: What is SQL?\nKiwiML: SQL is short for Structured Query Language, which is a declarative programming language typically used for querying, exploring, and interacting with structured data.\n\n"
     "User: What is an API?\nKiwiML: An application programming interface (API) is a way for two or more computer programs to communicate with each other. It is a type of software interface, offering a service to other pieces of software.\n\n"
@@ -43,7 +41,7 @@ primer = (
 ) #format pairs for sampling for ai
 
 
-#Helpers--------------------------------------------------------------------------------
+#Helper--------------------------------------------------------------------------------
 def optimalDevice():
     if torch.cuda.is_available():
         return torch.device("cuda") #nvidia gpu
@@ -51,15 +49,19 @@ def optimalDevice():
         return torch.device("mps") #apple silicon gpu
     return torch.device("cpu") #fallback and very slow
 
+def knownConfig(saved):
+    known = {f.name for f in fields(Config)} #names config has right now
+    return Config(**{k: v for k, v in saved.items() if k in known}) #fields removed from config are skipped so old saves still load
+
 
 #Main--------------------------------------------------------------------------------
 class Run:
     def __init__(self, config: Config, practice: Train):
         self.device = optimalDevice()
-        self.temperature = 0.75 #reply randomness where lower is safer and higher is more varied
-        self.config = config #model shape replaced by the checkpoint config if one existshi
+        self.temperature = 0.6 #a bit safer
+        self.config = config #model shape replaced by the checkpoint config if one exists
         self.practice = practice #training settings like batch accumulate rate interval and ceiling
-        self.length = 500 #max tokens per reply
+        self.length = 250 #max tokens per reply
         self.history = primer #conversation so far starting with the example pairs
         self.step = 0 #total training steps
         self.running = True #false ends the loop
@@ -76,7 +78,11 @@ class Run:
         saved = torch.load(memoryDir, map_location=self.device) if memoryDir.exists() else None
 
         if saved:
-            self.config = Config(**saved["config"])
+            self.config = knownConfig(saved["config"])
+
+        if saved and saved.get("tokenizer", "").startswith("{"): #new checkpoints carry their own tokenizer
+            if Tokenizer.from_str(saved["tokenizer"]).get_vocab() != self.tokenizer.get_vocab(): #same token to id map or the replies turn into word salad
+                raise SystemExit("token.json does not match the tokenizer these weights were trained with")
 
         if self.tokenizer.get_vocab_size() != self.config.vocab: #checked after loading the config so it compares with what the weights were trained on
             raise SystemExit("tokenizer and config vocab differ")
@@ -112,6 +118,7 @@ class Run:
             "/quit":  (self.quit, "exit console"),
             "/loss":  (self.checkLoss, "display training loss"),
             "/record": (self.useRecord, "use record model"),
+            "/continue": (self.continuation, "continue from text"),
         }
 
 
@@ -168,7 +175,7 @@ class Run:
         output = self.queryModel.query(ids, self.length, self.temperature, self.eot)
 
         generation = self.tokenizer.decode(output[0, ids.shape[1]:].tolist()) #new tokens only
-        generation = generation.split("\nUser:")[0].strip() #cut if it starts writing your next turn
+        generation = generation.split("\n")[0].strip() #first line only for now
 
         print("KiwiML: " + generation)
         self.history += " " + generation + "\n\n"
@@ -215,7 +222,11 @@ class Run:
                 if self.step % self.practice.interval == 0:
                     train, val = self.lossEstimate("train"), self.lossEstimate("val")
                     rate = self.optimizer.param_groups[0]["lr"]
-                    tqdm.write(f"step {self.step} | train {train:.3f} | val {val:.3f} | lr {rate:.1e} | seconds {int(time.time() - trainingInterval)}")
+                    seconds = int(time.time() - trainingInterval) #time for this interval including the loss check
+                    tqdm.write(f"step {self.step} | train {train:.3f} | val {val:.3f} | lr {rate:.1e} | seconds {seconds}")
+
+                    with open(root / "sheet.csv", "a") as log: #one row per interval so closing the terminal loses nothing
+                        log.write(f"{self.step},{train:.3f},{val:.3f},{seconds},{seconds / self.practice.interval:.2f}\n")
 
                     if val < self.recordVal: #new record so keep this version
                         self.recordVal = val
@@ -243,7 +254,10 @@ class Run:
 
         #computed once and used by getBatch on every step
         self.codes = list(self.memmap) #all section codes
-        self.codeWeights = [sectionWeights.get(k, 1) * sum(len(t) for t, _ in self.memmap[k]) for k in self.codes] #section size in train tokens times its weight
+        sizes = {k: sum(len(t) for t, _ in self.memmap[k]) for k in self.codes} #train tokens per section
+        leftover = 1 - sum(secShares.values()) #the share left for sections not listed in secShares
+        restSize = sum(n for k, n in sizes.items() if k not in secShares)
+        self.codeWeights = [secShares[k] if k in secShares else leftover * sizes[k] / restSize for k in self.codes] #listed sections get their share and the rest split the leftover by size
 
     def rateAt(self, step):
         warm, top = 200, self.practice.rate
@@ -300,7 +314,7 @@ class Run:
                 "config": asdict(self.config), #model shape these weights fit
                 "step": self.step,
             }, temp)
-            temp.replace(path) #instant swap so the real file is always a full keyException or full new save
+            temp.replace(path) #instant swap so the real file is always a full old or full new save
         finally:
             signal.signal(signal.SIGINT, keyException) #ctrl c works again even if the save crashed
 
@@ -326,9 +340,9 @@ class Run:
         print(f"step {self.step} | train {train:.3f} | val {val:.3f}")
 
     def useRecord(self, args):
-        if self.chatModel is not self.model:
-            self.chatModel = self.model
-            print(f"communicating with record latest step {self.step}")
+        if self.queryModel is not self.model: #already on the record so switch back to the latest
+            self.queryModel = self.model
+            print(f"communicating with latest step {self.step}")
             return
 
         if not recordDir.exists():
@@ -336,11 +350,17 @@ class Run:
             return
 
         saved = torch.load(recordDir, map_location=self.device)
-        c = Config(**saved["config"])
-        self.chatModel = Machine(vocab = c.vocab, context = c.context, embed = c.embed, numHeads = c.numHeads, numLayers = c.numLayers, dropOut = c.dropOut).to(self.device)
-        self.chatModel.load_state_dict(saved["weights"]) #weights only since chatting never needs the optimizer
-        self.chatModel.eval()
+        c = knownConfig(saved["config"])
+        self.queryModel = Machine(vocab = c.vocab, context = c.context, embed = c.embed, numHeads = c.numHeads, numLayers = c.numLayers, dropOut = c.dropOut).to(self.device)
+        self.queryModel.load_state_dict(saved["weights"]) #weights only since chatting never needs the optimizer
+        self.queryModel.eval()
         print(f"record step {saved['step']} val {saved['recordVal']:.3f}")
+
+    def continuation(self, args):
+        text = " ".join(args) #/write photosynthesis is becomes photosynthesis is
+        ids = torch.tensor([self.tokenizer.encode(text).ids], device=self.device)
+        output = self.queryModel.query(ids, 100, self.temperature, self.eot)
+        print(text + self.tokenizer.decode(output[0, ids.shape[1]:].tolist()))
 
 
 #Run--------------------------------------------------------------------------------
