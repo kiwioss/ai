@@ -10,7 +10,7 @@ class Config:
     embed: int = 640
     numHeads: int = 10
     numLayers: int = 10
-    dropOut: float = 0
+    dropOut: float = 0.1
 
 
 #Training--------------------------------------------------------------------------------
